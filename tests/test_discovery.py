@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 
+import pytest
+
+from repo_snapshot._foundation import ConfigError, RunFatal
 from repo_snapshot.discovery import discover_repos, normalize_remote, owner_allowed
+from repo_snapshot.runner import RunRequest, snapshot_run
 
 
 def test_given_mixed_projects_dir_when_discovering_then_only_personal_repos_are_included(
@@ -84,6 +89,151 @@ def test_given_explicit_mode_when_discovering_then_only_included_names_are_consi
     cfg = sandbox.load('[source]\ndiscovery_mode = "explicit"\ninclude_repos = ["two"]\n')
 
     assert [r.name for r in discover_repos(cfg).repos] == ["two"]
+
+
+def test_explicit_nested_gitfile_is_discovered_without_changing_the_checkout(sandbox):
+    parent = sandbox.make_repo("parent")
+    source = sandbox.make_repo("source")
+    nested = parent / "nested"
+    subprocess.run(
+        ["git", "-C", str(source), "worktree", "add", "--detach", str(nested)], check=True
+    )
+    cfg = sandbox.load('[source.additional_repos]\nNested = "parent/nested"\n')
+
+    before = subprocess.check_output(["git", "-C", str(nested), "rev-parse", "HEAD"])
+    result = discover_repos(cfg)
+    assert [(r.name, r.path) for r in result.repos if r.name == "Nested"] == [("Nested", nested)]
+    assert subprocess.check_output(["git", "-C", str(nested), "rev-parse", "HEAD"]) == before
+
+
+@pytest.mark.parametrize(
+    "relative", ["../outside", "/absolute/path", "parent/../outside", "parent/\\other"]
+)
+def test_additional_repo_rejects_escaping_paths(sandbox, relative):
+    with pytest.raises(ConfigError):
+        sandbox.load(f"[source.additional_repos]\nNested = {relative!r}\n")
+
+
+def test_additional_repo_never_bypasses_ancestor_exclusions_or_symlinks(sandbox):
+    private = sandbox.make_repo("work-private")
+    source = sandbox.make_repo("source")
+    subprocess.run(
+        ["git", "-C", str(source), "worktree", "add", "--detach", str(private / "nested")],
+        check=True,
+    )
+    (sandbox.projects / "alias").symlink_to(private)
+    cfg = sandbox.load(
+        '[source]\nexclude_repos = ["work-*"]\n'
+        '[source.additional_repos]\nDenied = "work-private/nested"\nViaLink = "alias/nested"\n'
+    )
+    sandbox.reset_logs()
+    result = discover_repos(cfg)
+    assert not {"Denied", "ViaLink"} & {r.name for r in result.repos}
+    assert not any("work-private" in call for call in sandbox.git_calls())
+
+
+def test_additional_repo_rejects_output_name_collisions(sandbox):
+    sandbox.make_repo("parent")
+    cfg = sandbox.load('[source.additional_repos]\nParent = "parent/nested"\n')
+    with pytest.raises(RunFatal, match="collides"):
+        discover_repos(cfg)
+
+
+def test_additional_gitfile_cannot_point_into_excluded_repository(sandbox):
+    parent = sandbox.make_repo("parent")
+    private = sandbox.make_repo("work-private")
+    nested = parent / "nested"
+    nested.mkdir()
+    (nested / ".git").write_text(f"gitdir: {private / '.git'}\n")
+    cfg = sandbox.load(
+        '[source]\nexclude_repos = ["work-*"]\n'
+        '[source.additional_repos]\nNested = "parent/nested"\n'
+    )
+    sandbox.reset_logs()
+    result = discover_repos(cfg)
+    assert "Nested" not in {r.name for r in result.repos}
+    assert not any(str(nested) in call for call in sandbox.git_calls())
+
+
+def test_additional_repo_respects_path_exclusion_before_running_git(sandbox):
+    parent = sandbox.make_repo("parent")
+    source = sandbox.make_repo("source")
+    nested = parent / "nested"
+    subprocess.run(
+        ["git", "-C", str(source), "worktree", "add", "--detach", str(nested)], check=True
+    )
+    cfg = sandbox.load(
+        '[source]\nexclude_repos = ["parent/nested"]\n'
+        '[source.additional_repos]\nNested = "parent/nested"\n'
+    )
+    sandbox.reset_logs()
+    assert "Nested" not in {r.name for r in discover_repos(cfg).repos}
+    assert not any(str(nested) in call for call in sandbox.git_calls())
+
+
+def test_additional_gitfile_cannot_use_excluded_common_directory(sandbox):
+    parent = sandbox.make_repo("parent")
+    private = sandbox.make_repo("work-private")
+    nested = parent / "nested"
+    nested.mkdir()
+    local_gitdir = parent / ".git" / "worktrees" / "custom"
+    local_gitdir.mkdir(parents=True)
+    (local_gitdir / "commondir").write_text(str(private / ".git"))
+    (nested / ".git").write_text(f"gitdir: {local_gitdir}\n")
+    cfg = sandbox.load(
+        '[source]\nexclude_repos = ["work-*"]\n'
+        '[source.additional_repos]\nNested = "parent/nested"\n'
+    )
+    sandbox.reset_logs()
+    result = discover_repos(cfg)
+    assert "Nested" not in {r.name for r in result.repos}
+    assert not any(str(nested) in call for call in sandbox.git_calls())
+
+
+def test_snapshot_exports_additional_checkout_without_fetching_or_mutating_it(sandbox, tmp_path):
+    parent = sandbox.make_repo("parent")
+    source = sandbox.make_repo("source")
+    nested = parent / "nested"
+    subprocess.run(
+        ["git", "-C", str(source), "worktree", "add", "--detach", str(nested)], check=True
+    )
+    sandbox.commit_local("source", "local.txt", "new local default-branch content\n")
+    expected = subprocess.check_output(
+        ["git", "-C", str(source), "rev-parse", "main"], text=True
+    ).strip()
+    index = source / ".git" / "worktrees" / "nested" / "index"
+    before = hashlib.sha256(index.read_bytes()).digest()
+    cfg = sandbox.load('[source.additional_repos]\nNested = "parent/nested"\n')
+    sandbox.reset_logs()
+    result = snapshot_run(
+        cfg, RunRequest(mode="export", no_upload=True, output_dir=str(tmp_path / "out"))
+    )
+    nested_result = next(repo for repo in result.repos if repo.name == "Nested")
+    assert nested_result.export_status == "EXPORTED"
+    assert nested_result.commit_sha == expected
+    assert "refs not refreshed" in nested_result.sync_detail
+    assert (tmp_path / "out" / "snapshot" / "repos" / "Nested" / "local.txt").exists()
+    assert hashlib.sha256(index.read_bytes()).digest() == before
+    calls = [c for c in sandbox.git_calls() if str(nested) in c]
+    assert not any({"fetch", "merge", "status"} & set(c.split()) for c in calls)
+
+
+def test_additional_checkout_still_runs_secret_scanner(sandbox, tmp_path):
+    parent = sandbox.make_repo("parent")
+    source = sandbox.make_repo("source", {"leak.txt": "FAKE_LEAK_ABCDEFGH12\n"})
+    nested = parent / "nested"
+    subprocess.run(
+        ["git", "-C", str(source), "worktree", "add", "--detach", str(nested)], check=True
+    )
+    cfg = sandbox.load(
+        '[source.additional_repos]\nNested = "parent/nested"\n'
+        '[secret_scan]\non_finding = "fail_repo"\n'
+    )
+    result = snapshot_run(
+        cfg, RunRequest(repos=["Nested"], no_upload=True, output_dir=str(tmp_path / "out"))
+    )
+    assert result.repos[0].export_status == "BLOCKED_SECRET"
+    assert not (tmp_path / "out" / "snapshot" / "repos" / "Nested").exists()
 
 
 def test_given_various_remote_url_forms_when_normalized_then_host_owner_repo():

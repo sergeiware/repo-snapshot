@@ -52,7 +52,7 @@ from .manifest import (
 from .remote import Rclone, completed_snapshots, plan_upload, promote_and_archive
 from .retention import RetentionResult, apply_retention
 from .secrets import SCRUBBED
-from .sync import NEEDS_ATTENTION, SyncResult, sync_repo
+from .sync import NEEDS_ATTENTION, SKIPPED, SyncResult, resolve_default_branch, sync_repo
 from .upload import read_upload_summary
 
 log = get_logger("runner")
@@ -277,9 +277,16 @@ async def _process_repo(
         with bound_context(repo=cand.name):
             try:
                 classify_only = req.skip_sync or req.dry_run or not cfg.sync.enabled
-                sync: SyncResult = await sync_repo(
-                    cand.path, cfg, mode="classify" if classify_only else "full", nice=nice
-                )
+                if cand.read_only:
+                    default = await resolve_default_branch(
+                        cand.path, cfg.sync.remote, cfg.export.default_branches
+                    )
+                    sync = SyncResult(SKIPPED, "read-only checkout; refs not refreshed", default)
+                    warnings.append(f"{cand.name}: read-only checkout; refs not refreshed")
+                else:
+                    sync = await sync_repo(
+                        cand.path, cfg, mode="classify" if classify_only else "full", nice=nice
+                    )
                 result.sync_status, result.sync_detail = sync.status, sync.detail
                 log.info("synced", status=sync.status, detail=sync.detail)
                 if req.mode == "sync":

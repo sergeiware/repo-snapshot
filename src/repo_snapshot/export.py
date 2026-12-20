@@ -79,6 +79,18 @@ async def select_ref(repo: RepoCandidate, sync: SyncResult, cfg: SnapshotConfig)
     if policy == "head_only" or (policy == "remote_or_ahead_local" and sync.status == AHEAD_LOCAL):
         return "HEAD", head_label
     remote_ref = f"{remote}/{default}" if default else None
+    if repo.read_only and policy == "remote_or_ahead_local" and remote_ref and default:
+        local_ref = f"refs/heads/{default}"
+        local = await git(repo.path, "rev-parse", "--verify", "--quiet", f"{local_ref}^{{commit}}")
+        upstream = await git(
+            repo.path, "rev-parse", "--verify", "--quiet", f"refs/remotes/{remote_ref}^{{commit}}"
+        )
+        if local.ok and upstream.ok and local.out != upstream.out:
+            ancestor = await git(repo.path, "merge-base", "--is-ancestor", upstream.out, local.out)
+            if ancestor.timed_out or ancestor.returncode not in (0, 1):
+                raise ExportError("cannot compare local and remote refs for read-only checkout")
+            if ancestor.ok:
+                return local_ref, local_ref
     if (
         remote_ref
         and (
