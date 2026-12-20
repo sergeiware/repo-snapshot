@@ -62,12 +62,15 @@ def consumer_block(pointer_name: str = "LATEST_SNAPSHOT.md") -> str:
         "## How to Use This Snapshot (ChatGPT & Gemini Sessions)\n\n"
         f"1. Open `{pointer_name}` in the drive root to find the active `snapshot-*` folder.\n"
         "2. Read `MANIFEST.md` (or `manifest.json`) in that folder and check the creation time, "
-        "each repo's commit, its sync status and its zip SHA-256.\n"
+        "each repo's ref or commit, its sync status and its zip SHA-256.\n"
         "3. Read files directly under `repos/<repo>/<path>`, or download `zips/<repo>.zip` and "
         "verify its SHA-256 against the manifest before analysing it.\n\n"
-        "Scope: the default branch of each included repository (a local default branch that is "
-        "ahead of its remote is exported as-is). Unmerged feature branches, linked worktrees and "
-        "repositories excluded by policy are not in the snapshot; check the Git host for those.\n"
+        "Scope: normally the default branch of each included repository (a local default branch "
+        "that is ahead of its remote is exported as-is). An explicitly opted-in repository "
+        "without a commit can instead export its staged index, identified by the ref "
+        "`staged index (uncommitted)` and a blank commit. Unstaged and untracked changes, "
+        "unmerged feature branches, linked worktrees and repositories excluded by policy are "
+        "not in the snapshot; check the source repository or Git host for those.\n"
     )
 
 
