@@ -12,11 +12,11 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ._foundation import get_logger, trace
+from ._foundation import get_logger, run_cmd, trace
 from .config import SnapshotConfig, matches_any, path_glob_regex
 from .discovery import RepoCandidate
 from .secrets import BLOCKED, ERROR, SCRUBBED, ScanResult, scan_staged_repo, scrub_staged_repo
-from .sync import AHEAD_LOCAL, SyncResult, git
+from .sync import AHEAD_LOCAL, SyncResult, git, git_env
 
 EXPORTED = "EXPORTED"
 FAILED = "FAILED"
@@ -105,10 +105,85 @@ async def _resolve(repo: RepoCandidate, ref: str) -> tuple[str, str, str]:
     return sha.out, date, subject.strip()
 
 
+async def _unborn_index(repo: RepoCandidate, ref: str, cfg: SnapshotConfig) -> bool:
+    if repo.name not in cfg.export.unborn_index_repos or ref != "HEAD":
+        return False
+    head = await git(repo.path, "symbolic-ref", "-q", "HEAD")
+    if not head.ok:
+        return False
+    if (await git(repo.path, "rev-parse", "--verify", "--quiet", head.out)).ok:
+        return False
+    return not (await git(repo.path, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")).ok
+
+
+async def _index_names(repo: RepoCandidate) -> list[str]:
+    index = await git(repo.path, "ls-files", "--stage", "-z")
+    if not index.ok:
+        raise ExportError("cannot read staged index")
+    names = []
+    for row in index.out.split("\0"):
+        if not row:
+            continue
+        metadata, separator, name = row.partition("\t")
+        if not separator or len(metadata.split()) != 3 or metadata.split()[2] != "0":
+            raise ExportError("staged index has unresolved entries")
+        names.append(name)
+    if not names:
+        raise ExportError("staged index is empty")
+    return names
+
+
+async def _archive_index(
+    repo: RepoCandidate, work: Path, target: Path, cfg: SnapshotConfig, nice: int
+) -> None:
+    # A private alternate index and object store keep Git from updating the source repository.
+    paths = []
+    for name in ("index", "objects"):
+        result = await git(repo.path, "rev-parse", "--path-format=absolute", "--git-path", name)
+        if not result.ok:
+            raise ExportError(f"cannot locate Git {name}")
+        paths.append(Path(result.out))
+    index, objects = paths
+    private_index = work / "index"
+    private_objects = work / "objects"
+    private_objects.mkdir(parents=True)
+    shutil.copyfile(index, private_index)
+    env = {
+        **git_env(),
+        "GIT_INDEX_FILE": str(private_index),
+        "GIT_OBJECT_DIRECTORY": str(private_objects),
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(objects),
+    }
+    cmd = ["git", "-C", str(repo.path)]
+    tree = await run_cmd(
+        [*cmd, "write-tree"], env=env, timeout=cfg.export.timeout_seconds, nice=nice
+    )
+    if not tree.ok:
+        raise ExportError("cannot write a private tree from the staged index")
+    archive = await run_cmd(
+        [*cmd, "archive", "--format=tar", f"--output={target}", tree.out],
+        env=env,
+        timeout=cfg.export.timeout_seconds,
+        nice=nice,
+    )
+    if not archive.ok:
+        raise ExportError("cannot archive the staged index")
+
+
 async def plan_export(repo: RepoCandidate, sync: SyncResult, cfg: SnapshotConfig) -> ExportOutcome:
     """Dry-run: resolve the ref and count what would be exported, writing nothing."""
     try:
         ref, label = await select_ref(repo, sync, cfg)
+        if await _unborn_index(repo, ref, cfg):
+            names = await _index_names(repo)
+            pats = list(exclusion_patterns(cfg, repo.name).values())
+            kept = [n for n in names if not matches_any(pats, n)]
+            return ExportOutcome(
+                PLANNED,
+                "staged index (uncommitted)",
+                files=len(kept),
+                excluded_files=len(names) - len(kept),
+            )
         sha, date, subject = await _resolve(repo, ref)
         listing = await git(repo.path, "ls-tree", "-r", "--name-only", "-z", sha, timeout=120)
         if not listing.ok:
@@ -191,30 +266,37 @@ async def export_repo(
 ) -> ExportOutcome:
     """Export ``repo`` into ``staging/snapshot/{zips,repos}``; stage nothing on failure.
 
-    Only committed Git content is read (``git archive``), so untracked scratch files,
-    ``.venv/`` and other working-tree state can never reach the output.
+    Committed Git content is used unless this unborn repo is explicitly opted into
+    staged-index export. Unstaged and untracked working-tree content is never read.
     """
     snap = staging / "snapshot"
     work = staging / "work" / repo.name
     tree = work / "tree"
     try:
         ref, label = await select_ref(repo, sync, cfg)
-        sha, date, subject = await _resolve(repo, ref)
         work.mkdir(parents=True, exist_ok=True)
         tar_path = work / "export.tar"
-        res = await git(
-            repo.path,
-            "archive",
-            "--format=tar",
-            f"--output={tar_path}",
-            sha,
-            timeout=cfg.export.timeout_seconds,
-            nice=nice,
-        )
-        if not res.ok:
-            raise ExportError(
-                "git archive timed out" if res.timed_out else f"git archive failed: {res.err[:200]}"
+        if await _unborn_index(repo, ref, cfg):
+            await _index_names(repo)
+            await _archive_index(repo, work, tar_path, cfg, nice)
+            label, sha, date, subject = "staged index (uncommitted)", "", "", ""
+        else:
+            sha, date, subject = await _resolve(repo, ref)
+            res = await git(
+                repo.path,
+                "archive",
+                "--format=tar",
+                f"--output={tar_path}",
+                sha,
+                timeout=cfg.export.timeout_seconds,
+                nice=nice,
             )
+            if not res.ok:
+                raise ExportError(
+                    "git archive timed out"
+                    if res.timed_out
+                    else f"git archive failed: {res.err[:200]}"
+                )
         cancel = threading.Event()
         task = asyncio.ensure_future(
             asyncio.to_thread(

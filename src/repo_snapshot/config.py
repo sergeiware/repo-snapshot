@@ -206,6 +206,7 @@ class ExportConfig(_Model):
         "remote_or_ahead_local"
     )
     default_branches: list[str] = Field(default_factory=lambda: ["main", "master"])
+    unborn_index_repos: list[str] = Field(default_factory=list)
     staging_root: str = ""
     min_local_free_mib: int = Field(default=2048, ge=0)
     exclude_paths: list[str] = Field(default_factory=list)
