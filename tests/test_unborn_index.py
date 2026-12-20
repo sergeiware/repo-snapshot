@@ -2,6 +2,7 @@
 
 import asyncio
 import subprocess
+from pathlib import Path
 
 from repo_snapshot.discovery import RepoCandidate
 from repo_snapshot.export import export_repo, plan_export
@@ -153,3 +154,6 @@ def test_snapshot_run_discovers_and_labels_opted_in_unborn_repo(sandbox, tmp_pat
     assert result.repos[0].export_ref == "staged index (uncommitted)"
     assert not result.repos[0].commit_sha
     assert result.repos[0].secret_scan_status == "CLEAN"
+    manifest = (Path(result.output_dir) / "MANIFEST.md").read_text()
+    assert "staged index (uncommitted)" in manifest
+    assert "Unstaged and untracked" in manifest
