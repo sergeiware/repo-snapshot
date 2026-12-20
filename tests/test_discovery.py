@@ -245,3 +245,30 @@ def test_given_various_remote_url_forms_when_normalized_then_host_owner_repo():
     assert not owner_allowed("https://github.com/exampleish/r", ["github.com/example"])
     assert not owner_allowed("", ["example"])
     assert owner_allowed("", [])
+
+
+def test_additional_checkout_does_not_silently_export_divergent_refs(sandbox, tmp_path):
+    parent = sandbox.make_repo("parent")
+    source = sandbox.make_repo("source")
+    nested = parent / "nested"
+    subprocess.run(
+        ["git", "-C", str(source), "worktree", "add", "--detach", str(nested)], check=True
+    )
+    sandbox.commit_local("source", "local.txt", "local branch\n")
+    subprocess.run(
+        ["git", "-C", str(nested), "checkout", "-b", "remote-side", "origin/main"], check=True
+    )
+    (nested / "remote.txt").write_text("remote branch\n")
+    subprocess.run(["git", "-C", str(nested), "add", "remote.txt"], check=True)
+    subprocess.run(["git", "-C", str(nested), "commit", "-m", "remote branch"], check=True)
+    subprocess.run(
+        ["git", "-C", str(source), "update-ref", "refs/remotes/origin/main", "remote-side"],
+        check=True,
+    )
+    cfg = sandbox.load('[source.additional_repos]\nNested = "parent/nested"\n')
+    result = snapshot_run(
+        cfg, RunRequest(repos=["Nested"], no_upload=True, output_dir=str(tmp_path / "out"))
+    )
+    assert result.repos[0].export_status == "FAILED"
+    assert "diverg" in str(result.repos[0]).lower()
+    assert not (tmp_path / "out" / "snapshot" / "repos" / "Nested").exists()

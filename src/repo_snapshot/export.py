@@ -91,6 +91,13 @@ async def select_ref(repo: RepoCandidate, sync: SyncResult, cfg: SnapshotConfig)
                 raise ExportError("cannot compare local and remote refs for read-only checkout")
             if ancestor.ok:
                 return local_ref, local_ref
+            reverse = await git(repo.path, "merge-base", "--is-ancestor", local.out, upstream.out)
+            if reverse.timed_out or reverse.returncode not in (0, 1):
+                raise ExportError("cannot compare local and remote refs for read-only checkout")
+            if not reverse.ok:
+                raise ExportError(
+                    "local and remote default branches diverged in read-only checkout"
+                )
     if (
         remote_ref
         and (
