@@ -17,6 +17,12 @@ Each run, in parallel and per repository:
 One failing repo never stops the others. Only run-level failures (no `rclone`, expired drive
 login, nothing exported) abort the run.
 
+An unborn repository (one without a first commit) can be explicitly included with
+`[export] unborn_index_repos = ["repo-name"]`. This exports its staged index, labels it as
+uncommitted, and applies the same exclusions and secret scan. Unstaged edits and untracked
+files remain outside the snapshot. Empty or conflicted indexes fail rather than producing a
+misleading snapshot. Existing repositories continue to export committed content.
+
 ### How a snapshot is promoted
 
 The first run copies batches into a marked staging folder and then moves it into place. On
