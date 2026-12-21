@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from repo_snapshot import __version__
+
 ROOT = Path(__file__).resolve().parents[1]
 UV = shutil.which("uv")  # resolved now: the sandbox fixture later narrows PATH
 pytestmark = [
@@ -81,7 +83,7 @@ def test_given_built_wheel_in_fresh_venv_when_run_end_to_end_then_version_doctor
 
     assert str(installed) in where and str(ROOT) not in where  # not the checkout
     assert "ai-harness" not in packages and "ai-chassis" not in packages
-    assert version.stdout.startswith("repo-snapshot 0.1.") and version.returncode == 0
+    assert version.stdout.strip() == f"repo-snapshot {__version__}" and version.returncode == 0
     assert doctor.returncode == 0, doctor.stdout + doctor.stderr
     assert full.returncode == 0, full.stdout + full.stderr
     summary = json.loads(full.stdout)
