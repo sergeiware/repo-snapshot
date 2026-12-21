@@ -576,46 +576,49 @@ def _execute(cfg: SnapshotConfig, req: RunRequest, run_id: str, log_path: str | 
     )
     t0 = time.monotonic()
     lock = FileLock(cfg.state_dir / "run.lock")
+    acquired = False
     try:
-        if not lock.acquire(cfg.execution.lock_wait_seconds):
-            raise RunFatal(
-                f"another repo-snapshot run holds {cfg.state_dir / 'run.lock'} "
-                f"(waited {cfg.execution.lock_wait_seconds:g}s)"
-            )
-        with _sigterm_as_fatal():
-            asyncio.run(_run_async(cfg, req, summary))
-    except RunFatal as exc:
-        summary.fatal_error = Redactor()(str(exc))
-        log.error("run_fatal", error=summary.fatal_error, auth=getattr(exc, "auth", False))
-    except Exception as exc:  # last-resort: still produce a summary and exit 3
-        summary.fatal_error = Redactor()(f"{type(exc).__name__}: {exc}")
-        log.error("run_crashed", error=summary.fatal_error)
+        try:
+            acquired = lock.acquire(cfg.execution.lock_wait_seconds)
+            if not acquired:
+                raise RunFatal(
+                    f"another repo-snapshot run holds {cfg.state_dir / 'run.lock'} "
+                    f"(waited {cfg.execution.lock_wait_seconds:g}s)"
+                )
+            with _sigterm_as_fatal():
+                asyncio.run(_run_async(cfg, req, summary))
+        except RunFatal as exc:
+            summary.fatal_error = Redactor()(str(exc))
+            log.error("run_fatal", error=summary.fatal_error, auth=getattr(exc, "auth", False))
+        except Exception as exc:  # last-resort: still produce a summary and exit 3
+            summary.fatal_error = Redactor()(f"{type(exc).__name__}: {exc}")
+            log.error("run_crashed", error=summary.fatal_error)
+        finished = utc_now()
+        summary.finished_at_utc = _iso(finished)
+        summary.duration_seconds = round(time.monotonic() - t0, 2)
+        summary.exit_code = exit_code_for(summary)
+        c = summary.counts
+        log.info(
+            "run_summary",
+            exit_code=summary.exit_code,
+            snapshot=summary.snapshot_name,
+            discovered=c.discovered,
+            exported=c.exported,
+            export_failed=c.export_failed,
+            secret_blocked=c.secret_blocked,
+            needs_human=c.needs_human,
+            sync_errors=c.sync_errors,
+            fatal=summary.fatal_error,
+            warnings=len(summary.warnings),
+        )
+        if acquired and not req.dry_run:
+            try:
+                write_last_run(cfg, summary)
+            except OSError as exc:
+                summary.warnings.append(f"could not write last-run.json: {exc}")
+        return summary
     finally:
         lock.release()
-    finished = utc_now()
-    summary.finished_at_utc = _iso(finished)
-    summary.duration_seconds = round(time.monotonic() - t0, 2)
-    summary.exit_code = exit_code_for(summary)
-    c = summary.counts
-    log.info(
-        "run_summary",
-        exit_code=summary.exit_code,
-        snapshot=summary.snapshot_name,
-        discovered=c.discovered,
-        exported=c.exported,
-        export_failed=c.export_failed,
-        secret_blocked=c.secret_blocked,
-        needs_human=c.needs_human,
-        sync_errors=c.sync_errors,
-        fatal=summary.fatal_error,
-        warnings=len(summary.warnings),
-    )
-    if not req.dry_run:
-        try:
-            write_last_run(cfg, summary)
-        except OSError as exc:
-            summary.warnings.append(f"could not write last-run.json: {exc}")
-    return summary
 
 
 def snapshot_run(

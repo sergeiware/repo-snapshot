@@ -196,12 +196,37 @@ def test_given_another_run_holds_the_lock_when_run_then_exit_3_without_touching_
     sandbox.make_repo("r")
     cfg = sandbox.load()
     sandbox.reset_logs()
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    last_run = cfg.state_dir / "last-run.json"
+    last_run.write_text('{"run_id":"previous"}\n')
     with FileLock(cfg.state_dir / "run.lock") as lock:
         assert lock.acquire(0)
         summary = snapshot_run(cfg, RunRequest())
 
     assert summary.exit_code == 3 and "another repo-snapshot run" in (summary.fatal_error or "")
     assert sandbox.rclone_calls() == [] and sandbox.git_calls() == []
+    assert last_run.read_text() == '{"run_id":"previous"}\n'
+
+
+def test_last_run_is_published_while_run_lock_is_still_held(sandbox, monkeypatch):
+    from repo_snapshot import runner
+    from repo_snapshot._foundation import lock_is_held
+
+    sandbox.make_repo("r")
+    cfg = sandbox.load()
+    original = runner.write_last_run
+    lock_seen = []
+
+    def write_checked(config, summary):
+        lock_seen.append(lock_is_held(config.state_dir / "run.lock"))
+        original(config, summary)
+
+    monkeypatch.setattr(runner, "write_last_run", write_checked)
+
+    summary = snapshot_run(cfg, RunRequest())
+
+    assert summary.exit_code == 0
+    assert lock_seen == [True]
 
 
 def test_given_dry_run_when_run_then_nothing_is_written_locally_or_remotely(sandbox):
