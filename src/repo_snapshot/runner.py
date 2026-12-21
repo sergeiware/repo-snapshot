@@ -138,6 +138,7 @@ class RunSummary(BaseModel):
     exit_code: int = EXIT_OK
     fatal_error: str | None = None
     housekeeping_failed: bool = False
+    discovery_incomplete: bool = False
     log_path: str | None = None
     counts: Counts = Field(default_factory=Counts)
     totals: Totals = Field(default_factory=Totals)
@@ -189,7 +190,7 @@ def exit_code_for(summary: RunSummary) -> int:
     for r in summary.repos:
         if r.sync_status in NEEDS_ATTENTION or r.export_status in (FAILED, BLOCKED_SECRET):
             return EXIT_PARTIAL
-    return EXIT_PARTIAL if summary.housekeeping_failed else EXIT_OK
+    return EXIT_PARTIAL if summary.housekeeping_failed or summary.discovery_incomplete else EXIT_OK
 
 
 def compute_counts(repos: list[RepoResult], discovery: DiscoveryResult) -> Counts:
@@ -370,6 +371,7 @@ async def _run_async(cfg: SnapshotConfig, req: RunRequest, summary: RunSummary) 
         )
     discovery = await asyncio.to_thread(discover_repos, cfg, only=req.repos, tier=req.tier)
     summary.excluded = [{"name": e.name, "reason": e.reason} for e in discovery.excluded]
+    summary.discovery_incomplete = any(e.incomplete for e in discovery.excluded)
     log.info("discovered", repos=len(discovery.repos), excluded=len(discovery.excluded))
 
     staging: Path | None = None

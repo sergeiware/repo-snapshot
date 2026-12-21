@@ -24,6 +24,7 @@ class ExcludedRepo:
     name: str
     reason: str
     policy: bool = True
+    incomplete: bool = False
 
 
 @dataclass
@@ -218,7 +219,11 @@ def discover_repos(
         else:
             path = _safe_additional_repo(root, relative, exclude + selection_exclude)
             if path is None:
-                result.excluded.append(ExcludedRepo(name, "unsafe or unavailable additional repo"))
+                result.excluded.append(
+                    ExcludedRepo(
+                        name, "unsafe or unavailable additional repo", policy=False, incomplete=True
+                    )
+                )
                 continue
         git_marker = path / ".git"
         if not git_marker.is_dir() and not (relative is not None and git_marker.is_file()):
