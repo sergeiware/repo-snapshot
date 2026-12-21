@@ -16,6 +16,7 @@ class RepoCandidate:
     name: str
     path: Path
     remote_url: str
+    read_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,7 @@ class ExcludedRepo:
     name: str
     reason: str
     policy: bool = True
+    incomplete: bool = False
 
 
 @dataclass
@@ -71,6 +73,75 @@ def remote_url_of(repo: Path, remote: str) -> str:
     return redact_url(res.out) if res.ok else ""
 
 
+def _excluded_parts(parts: tuple[str, ...], exclusions: list[re.Pattern[str]]) -> bool:
+    names = (*parts, *("/".join(parts[:end]) for end in range(1, len(parts) + 1)))
+    return any(matches_any(exclusions, name) for name in names)
+
+
+def _allowed_gitdir(root: Path, path: Path, exclusions: list[re.Pattern[str]]) -> bool:
+    try:
+        parts = path.resolve(strict=True).relative_to(root.resolve()).parts
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return not _excluded_parts(parts, exclusions)
+
+
+def _small_file(path: Path) -> str | None:
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(4097)
+        if len(data) > 4096:
+            return None
+        return data.decode("utf-8").strip()
+    except (OSError, UnicodeError):
+        return None
+
+
+def _safe_additional_repo(
+    root: Path, relative: str, exclusions: list[re.Pattern[str]]
+) -> Path | None:
+    path = root
+    for part in relative.split("/"):
+        path = path / part
+        if path.is_symlink() or not path.is_dir():
+            return None
+    marker = path / ".git"
+    if marker.is_symlink():
+        return None
+    if marker.is_dir():
+        gitdir = marker
+    elif marker.is_file():
+        content = _small_file(marker)
+        if not content or "\n" in content or not content.startswith("gitdir: "):
+            return None
+        gitdir = path / content.removeprefix("gitdir: ")
+    else:
+        return None
+    if not _allowed_gitdir(root, gitdir, exclusions):
+        return None
+    common_file = gitdir / "commondir"
+    if common_file.is_symlink():
+        return None
+    if common_file.exists():
+        common_path = _small_file(common_file)
+        if not common_path or "\n" in common_path:
+            return None
+        if not _allowed_gitdir(root, gitdir / common_path, exclusions):
+            return None
+    top = run_cmd_sync(["git", "-C", str(path), "rev-parse", "--show-toplevel"], timeout=15)
+    common = run_cmd_sync(
+        ["git", "-C", str(path), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        timeout=15,
+    )
+    if not top.ok or not common.ok:
+        return None
+    if Path(top.out).resolve() != path.resolve():
+        return None
+    if not _allowed_gitdir(root, Path(common.out), exclusions):
+        return None
+    return path
+
+
 def discover_repos(
     cfg: SnapshotConfig, *, only: list[str] | None = None, tier: int | None = None
 ) -> DiscoveryResult:
@@ -94,13 +165,25 @@ def discover_repos(
     wanted = set(only) if only else None
     result = DiscoveryResult()
 
-    for entry in sorted(os.scandir(root), key=lambda e: e.name):
-        name = entry.name
+    entries = sorted(os.scandir(root), key=lambda e: e.name)
+    names = {entry.name.casefold() for entry in entries}
+    for name in src.additional_repos:
+        if name.casefold() in names:
+            raise RunFatal(f"additional repo name collides with an existing entry: {name}")
+        names.add(name.casefold())
+    candidates = [(e.name, e, None) for e in entries]
+    candidates.extend((name, None, path) for name, path in sorted(src.additional_repos.items()))
+
+    for name, entry, relative in candidates:
         if name.startswith("."):
             continue
-        is_link = entry.is_symlink()
-        if not is_link and not entry.is_dir(follow_symlinks=False):
-            continue
+        if relative is None:
+            assert entry is not None
+            is_link = entry.is_symlink()
+            if not is_link and not entry.is_dir(follow_symlinks=False):
+                continue
+        else:
+            is_link = False
         if wanted is not None and name not in wanted:
             continue
         if src.discovery_mode == "explicit" and name not in include:
@@ -122,12 +205,28 @@ def discover_repos(
         if matches_any(exclude, name):
             result.excluded.append(ExcludedRepo(name, "matches exclude_repos"))
             continue
+        if relative is not None and _excluded_parts(
+            tuple(relative.split("/")), exclude + selection_exclude
+        ):
+            result.excluded.append(ExcludedRepo(name, "ancestor matches an exclusion"))
+            continue
         if is_link and not src.follow_symlinks:
             result.excluded.append(ExcludedRepo(name, "symlink (follow_symlinks = false)"))
             continue
-        path = Path(entry.path)
+        if relative is None:
+            assert entry is not None
+            path = Path(entry.path)
+        else:
+            path = _safe_additional_repo(root, relative, exclude + selection_exclude)
+            if path is None:
+                result.excluded.append(
+                    ExcludedRepo(
+                        name, "unsafe or unavailable additional repo", policy=False, incomplete=True
+                    )
+                )
+                continue
         git_marker = path / ".git"
-        if not git_marker.is_dir():
+        if not git_marker.is_dir() and not (relative is not None and git_marker.is_file()):
             reason = "linked worktree or gitfile" if git_marker.exists() else "not a git repository"
             result.excluded.append(ExcludedRepo(name, reason, policy=git_marker.exists()))
             continue
@@ -139,12 +238,14 @@ def discover_repos(
         if name not in include and not owner_allowed(url, src.allowed_remote_owners):
             result.excluded.append(ExcludedRepo(name, "remote owner not in allowed_remote_owners"))
             continue
-        result.repos.append(RepoCandidate(name, path, url))
+        result.repos.append(RepoCandidate(name, path, url, read_only=relative is not None))
 
     if wanted:
         missing = sorted(wanted - {r.name for r in result.repos})
         for name in missing:
             if not any(e.name == name for e in result.excluded):
-                result.excluded.append(ExcludedRepo(name, "requested repo not found", policy=False))
+                result.excluded.append(
+                    ExcludedRepo(name, "requested repo not found", policy=False, incomplete=True)
+                )
     result.repos.sort(key=lambda repo: priority.get(repo.name, (unlisted, 0)))
     return result

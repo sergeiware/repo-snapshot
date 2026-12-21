@@ -268,7 +268,9 @@ def upload_batches(
                 add(batch)
                 queue.append((batch, False))
 
-    def transfer(batch: Batch, verify: bool) -> tuple[float, RemoteError | None, bool]:
+    def transfer(
+        batch: Batch, verify: bool, budget_slots: int
+    ) -> tuple[float, RemoteError | None, bool]:
         started = time.monotonic()
 
         def time_left() -> float:
@@ -278,15 +280,24 @@ def upload_batches(
             return remaining
 
         try:
-            if verify and rc.batch_present(remote, batch.files, batch.bytes, timeout=time_left()):
+            if verify and rc.batch_present(
+                remote,
+                batch.files,
+                batch.bytes,
+                timeout=time_left(),
+                batch_budget_slots=budget_slots,
+            ):
                 return time.monotonic() - started, None, True
-            rc.copy_batch(root, remote, batch.files, timeout=time_left())
+            rc.copy_batch(
+                root, remote, batch.files, timeout=time_left(), batch_budget_slots=budget_slots
+            )
             must_verify = [path for path in batch.files if path in required]
             if must_verify and not rc.batch_present(
                 remote,
                 must_verify,
                 sum(entries[path][0] for path in must_verify),
                 timeout=time_left(),
+                batch_budget_slots=budget_slots,
             ):
                 raise RemoteError("required files in the upload batch failed verification")
         except RemoteError as exc:
@@ -311,6 +322,11 @@ def upload_batches(
                 queue.rotate(-ready)
                 batch, verify = queue.popleft()
                 queue.rotate(ready)
+                budget_slots = (
+                    1
+                    if not running and all(item.group == batch.group for item, _ in queue)
+                    else rc.batch_slots
+                )
                 key = batch.file_list_digest
                 run_attempts[key] = run_attempts.get(key, 0) + 1
                 if not verify:
@@ -332,7 +348,7 @@ def upload_batches(
                     bytes_per_second=round(rate),
                     eta_seconds=round(remaining / rate) if rate else None,
                 )
-                running[pool.submit(transfer, batch, verify)] = batch, verify
+                running[pool.submit(transfer, batch, verify, budget_slots)] = batch, verify
 
             if not running:
                 break

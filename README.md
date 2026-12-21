@@ -144,6 +144,21 @@ Repository selection is fail-closed: `exclude_repos` globs and symlinks are reje
 Git read, `allowed_remote_owners` and `denied_remote_patterns` filter on the origin URL, and
 `include_repos` only bypasses the owner allowlist.
 
+To include a nested checkout as a separate repository, opt it in with a unique output name and
+a path relative to `projects_dir`:
+
+```toml
+[source.additional_repos]
+NestedProject = "parent/NestedProject"
+```
+
+Additional checkouts are read-only: their refs are not fetched or updated, and the manifest
+warns that the export uses locally available refs. Paths must stay within `projects_dir` without
+symlinks, excluded ancestors or excluded Git directories. Existing selection, remote and secret
+policies still apply. A name that collides with another project stops the run.
+An unsafe or unavailable configured checkout makes the run partial (exit code 10) and is listed
+in the report; other eligible repositories are still exported.
+
 To keep repositories in the snapshot when their findings can be removed, run
 `repo-snapshot run --set secret_scan.on_finding=scrub` or save these settings in your config.
 

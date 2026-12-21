@@ -1,6 +1,8 @@
 """Acceptance criteria for resumable upload through its CLI entry point."""
 
 import json
+import threading
+from types import SimpleNamespace
 
 
 def test_timeout_leaves_only_failed_files_outstanding_and_rerun_resumes(sandbox, monkeypatch):
@@ -92,6 +94,79 @@ batch_adaptive = false
     for line in events:
         assert "bytes_per_second=" in line and "eta_seconds=" in line
     assert json.loads(done.stdout)["upload"]["complete"]
+
+
+def test_final_single_group_uses_available_batch_budget(sandbox):
+    sandbox.make_repo("large", {f"file-{n}": "x" for n in range(8)})
+    config = sandbox.write_config(
+        """
+[export]
+emit_zips = false
+[remote]
+transfers = 8
+checkers = 4
+tpslimit = 8
+batch_parallelism = 4
+batch_max_files = 1
+batch_adaptive = false
+"""
+    )
+
+    sandbox.cli("run", "--config", str(config), "--json", check=True)
+
+    copies = sandbox.calls_of("copy")
+    budgets = [
+        (
+            int(call[call.index("--transfers") + 1]),
+            int(call[call.index("--checkers") + 1]),
+            float(call[call.index("--tpslimit") + 1]),
+        )
+        for call in copies
+    ]
+    assert (8, 4, 8.0) in budgets
+    assert all(
+        transfers <= 8 and checkers <= 4 and tps <= 8 for transfers, checkers, tps in budgets
+    )
+
+
+def test_parallel_groups_never_share_a_full_batch_budget(tmp_path):
+    from repo_snapshot.config import SnapshotConfig
+    from repo_snapshot.upload import UploadProgress, upload_batches
+
+    cfg = SnapshotConfig.model_validate(
+        {
+            "execution": {"state_dir": str(tmp_path / "state")},
+            "remote": {"batch_parallelism": 2, "batch_max_files": 1, "batch_adaptive": False},
+        }
+    )
+    barrier = threading.Barrier(2)
+    lock = threading.Lock()
+    active = []
+    observed = []
+
+    def copy_batch(_root, _remote, files, *, timeout, batch_budget_slots):
+        with lock:
+            active.append(batch_budget_slots)
+            observed.append(tuple(active))
+        if files[0].endswith("first"):
+            barrier.wait(timeout=10)
+        with lock:
+            active.remove(batch_budget_slots)
+
+    rc = SimpleNamespace(cfg=cfg, batch_slots=2, copy_batch=copy_batch)
+    progress = UploadProgress(
+        snapshot_name="test", scope="test", remote_root="test", created_at="test", target="test"
+    )
+    entries = {
+        "repos/a/first": (1, "a1"),
+        "repos/a/second": (1, "a2"),
+        "repos/b/first": (1, "b1"),
+    }
+
+    upload_batches(rc, tmp_path, "test", progress, entries, set())
+
+    assert any(len(slots) == 2 for slots in observed)
+    assert all(sum(1 / slots for slots in concurrent) <= 1 for concurrent in observed)
 
 
 def test_required_file_verification_uses_the_batch_retry_budget(sandbox, monkeypatch):
