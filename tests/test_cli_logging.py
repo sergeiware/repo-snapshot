@@ -210,7 +210,7 @@ def test_policy_excluded_nested_checkout_does_not_make_export_partial(sandbox, t
     assert any(item["name"] == "Nested" for item in report["excluded"])
 
 
-def test_explicitly_requested_policy_exclusion_is_partial(sandbox, tmp_path):
+def test_explicitly_requested_policy_exclusion_remains_nonblocking(sandbox, tmp_path):
     sandbox.make_repo("parent")
     cfg = sandbox.write_config(
         '[source]\nexclude_repos = ["private-*"]\n'
@@ -229,7 +229,7 @@ def test_explicitly_requested_policy_exclusion_is_partial(sandbox, tmp_path):
         "--json",
     )
 
-    assert res.returncode == 10
+    assert res.returncode == 0
     assert any(item["name"] == "Nested" for item in json.loads(res.stdout)["excluded"])
 
 

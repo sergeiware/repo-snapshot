@@ -373,7 +373,7 @@ async def _run_async(cfg: SnapshotConfig, req: RunRequest, summary: RunSummary) 
     summary.excluded = [{"name": e.name, "reason": e.reason} for e in discovery.excluded]
     requested = set(req.repos or ())
     summary.discovery_incomplete = any(
-        e.incomplete or e.name in requested for e in discovery.excluded
+        e.incomplete or (e.name in requested and not e.policy) for e in discovery.excluded
     )
     log.info("discovered", repos=len(discovery.repos), excluded=len(discovery.excluded))
 
