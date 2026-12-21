@@ -144,6 +144,50 @@ def test_missing_configured_nested_checkout_makes_export_partial(sandbox, tmp_pa
     assert (out / "snapshot" / "zips" / "parent.zip").exists()
 
 
+def test_requested_missing_repo_makes_export_partial_and_keeps_existing(sandbox, tmp_path):
+    sandbox.make_repo("parent")
+    cfg = sandbox.write_config()
+    out = tmp_path / "staged"
+
+    res = sandbox.cli(
+        "export",
+        "--config",
+        str(cfg),
+        "--repos",
+        "parent,missing",
+        "--no-upload",
+        "--output-dir",
+        str(out),
+        "--json",
+    )
+
+    assert res.returncode == 10
+    report = json.loads(res.stdout)
+    assert any(item["name"] == "missing" for item in report["excluded"])
+    assert (out / "snapshot" / "zips" / "parent.zip").exists()
+
+
+def test_requested_non_repo_directory_makes_export_partial(sandbox, tmp_path):
+    sandbox.make_repo("parent")
+    (sandbox.projects / "not-a-repo").mkdir()
+    cfg = sandbox.write_config()
+
+    res = sandbox.cli(
+        "export",
+        "--config",
+        str(cfg),
+        "--repos",
+        "parent,not-a-repo",
+        "--no-upload",
+        "--output-dir",
+        str(tmp_path / "staged"),
+        "--json",
+    )
+
+    assert res.returncode == 10
+    assert any(item["name"] == "not-a-repo" for item in json.loads(res.stdout)["excluded"])
+
+
 def test_policy_excluded_nested_checkout_does_not_make_export_partial(sandbox, tmp_path):
     sandbox.make_repo("parent")
     cfg = sandbox.write_config(
@@ -164,6 +208,29 @@ def test_policy_excluded_nested_checkout_does_not_make_export_partial(sandbox, t
     assert res.returncode == 0
     report = json.loads(res.stdout)
     assert any(item["name"] == "Nested" for item in report["excluded"])
+
+
+def test_explicitly_requested_policy_exclusion_is_partial(sandbox, tmp_path):
+    sandbox.make_repo("parent")
+    cfg = sandbox.write_config(
+        '[source]\nexclude_repos = ["private-*"]\n'
+        '[source.additional_repos]\nNested = "private-parent/nested"\n'
+    )
+
+    res = sandbox.cli(
+        "export",
+        "--config",
+        str(cfg),
+        "--repos",
+        "parent,Nested",
+        "--no-upload",
+        "--output-dir",
+        str(tmp_path / "staged"),
+        "--json",
+    )
+
+    assert res.returncode == 10
+    assert any(item["name"] == "Nested" for item in json.loads(res.stdout)["excluded"])
 
 
 def test_given_bad_usage_when_run_then_exit_code_is_2(sandbox):

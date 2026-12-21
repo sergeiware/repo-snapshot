@@ -371,7 +371,10 @@ async def _run_async(cfg: SnapshotConfig, req: RunRequest, summary: RunSummary) 
         )
     discovery = await asyncio.to_thread(discover_repos, cfg, only=req.repos, tier=req.tier)
     summary.excluded = [{"name": e.name, "reason": e.reason} for e in discovery.excluded]
-    summary.discovery_incomplete = any(e.incomplete for e in discovery.excluded)
+    requested = set(req.repos or ())
+    summary.discovery_incomplete = any(
+        e.incomplete or e.name in requested for e in discovery.excluded
+    )
     log.info("discovered", repos=len(discovery.repos), excluded=len(discovery.excluded))
 
     staging: Path | None = None

@@ -244,6 +244,8 @@ def discover_repos(
         missing = sorted(wanted - {r.name for r in result.repos})
         for name in missing:
             if not any(e.name == name for e in result.excluded):
-                result.excluded.append(ExcludedRepo(name, "requested repo not found", policy=False))
+                result.excluded.append(
+                    ExcludedRepo(name, "requested repo not found", policy=False, incomplete=True)
+                )
     result.repos.sort(key=lambda repo: priority.get(repo.name, (unlisted, 0)))
     return result
