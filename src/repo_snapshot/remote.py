@@ -77,10 +77,11 @@ class Rclone:
         timeout: float = 300,
         input_bytes: bytes | None = None,
         batch: bool = False,
+        batch_budget_slots: int | None = None,
     ) -> CmdResult:
         trace(log, "rclone", cmd=args[0], argc=len(args))
         r = self.cfg.remote
-        slots = self.job_slots * (self.batch_slots if batch else 1)
+        slots = self.job_slots * ((batch_budget_slots or self.batch_slots) if batch else 1)
         budget = [
             "--transfers",
             str(r.transfers // slots),
@@ -157,7 +158,15 @@ class Rclone:
         return self.run("cat", self.path(sub)).stdout.decode("utf-8", "replace")
 
     # -- mutating ----------------------------------------------------------
-    def copy_batch(self, local: Path, sub: str, files: list[str], *, timeout: float) -> None:
+    def copy_batch(
+        self,
+        local: Path,
+        sub: str,
+        files: list[str],
+        *,
+        timeout: float,
+        batch_budget_slots: int | None = None,
+    ) -> None:
         if len(files) == 1 and ("\n" in files[0] or "\r" in files[0]):
             args = ("copyto", str(local / files[0]), self.path(f"{sub}/{files[0]}"))
             paths = None
@@ -171,9 +180,18 @@ class Rclone:
             timeout=timeout,
             input_bytes=paths,
             batch=True,
+            batch_budget_slots=batch_budget_slots,
         )
 
-    def batch_present(self, sub: str, files: list[str], size: int, *, timeout: float) -> bool:
+    def batch_present(
+        self,
+        sub: str,
+        files: list[str],
+        size: int,
+        *,
+        timeout: float,
+        batch_budget_slots: int | None = None,
+    ) -> bool:
         if len(files) == 1 and ("\n" in files[0] or "\r" in files[0]):
             args = (self.path(f"{sub}/{files[0]}"), "--stat")
             paths = None
@@ -183,7 +201,14 @@ class Rclone:
             paths = ("\n".join(files) + "\n").encode("utf-8")
             command = "size"
         try:
-            res = self.run(command, *args, timeout=timeout, input_bytes=paths, batch=True)
+            res = self.run(
+                command,
+                *args,
+                timeout=timeout,
+                input_bytes=paths,
+                batch=True,
+                batch_budget_slots=batch_budget_slots,
+            )
         except RemoteError as exc:
             if exc.code in (3, 4) and not exc.auth:
                 return False
