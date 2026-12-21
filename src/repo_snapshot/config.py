@@ -145,6 +145,7 @@ class SourceConfig(_Model):
     projects_dir: str = "~/projects"
     discovery_mode: Literal["discover", "explicit"] = "discover"
     include_repos: list[str] = Field(default_factory=list)
+    additional_repos: dict[str, str] = Field(default_factory=dict)
     exclude_repos: list[str] = Field(default_factory=list)
     allowed_remote_owners: list[str] = Field(default_factory=list)
     denied_remote_patterns: list[str] = Field(default_factory=list)
@@ -153,6 +154,17 @@ class SourceConfig(_Model):
     include: list[str] = Field(default_factory=list)
     exclude: list[str] = Field(default_factory=list)
     unlisted: Literal["after", "skip"] = "after"
+
+    @field_validator("additional_repos")
+    @classmethod
+    def _additional_repos(cls, value: dict[str, str]) -> dict[str, str]:
+        for name, relative in value.items():
+            parts = relative.split("/")
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+                raise ValueError("additional repo names must be safe bare names")
+            if len(parts) < 2 or any(not p or p.startswith(".") or "\\" in p for p in parts):
+                raise ValueError("additional repo paths must be non-hidden relative paths")
+        return value
 
     @field_validator("exclude_repos", "exclude")
     @classmethod
