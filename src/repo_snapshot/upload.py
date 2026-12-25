@@ -273,30 +273,28 @@ def upload_batches(
     ) -> tuple[float, RemoteError | None, bool]:
         started = time.monotonic()
 
-        def time_left() -> float:
-            remaining = cfg.batch_timeout_seconds - (time.monotonic() - started)
-            if remaining <= 0:
-                raise RemoteError("upload batch timed out", timed_out=True, code=124)
-            return remaining
-
         try:
             if verify and rc.batch_present(
                 remote,
                 batch.files,
                 batch.bytes,
-                timeout=time_left(),
+                timeout=cfg.batch_timeout_seconds,
                 batch_budget_slots=budget_slots,
             ):
                 return time.monotonic() - started, None, True
             rc.copy_batch(
-                root, remote, batch.files, timeout=time_left(), batch_budget_slots=budget_slots
+                root,
+                remote,
+                batch.files,
+                stall_seconds=cfg.batch_timeout_seconds,
+                batch_budget_slots=budget_slots,
             )
             must_verify = [path for path in batch.files if path in required]
             if must_verify and not rc.batch_present(
                 remote,
                 must_verify,
                 sum(entries[path][0] for path in must_verify),
-                timeout=time_left(),
+                timeout=cfg.batch_timeout_seconds,
                 batch_budget_slots=budget_slots,
             ):
                 raise RemoteError("required files in the upload batch failed verification")

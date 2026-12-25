@@ -139,13 +139,15 @@ checkers = 8
 tpslimit = 8
 retries = 3
 low_level_retries = 10
+# Stop a copy inside the remote after this long without progress. A moving copy has no limit.
 upload_timeout_seconds = 1800
 # Local-to-remote upload limits. A file larger than the byte limit uploads alone.
 batch_max_files = 250
 batch_max_bytes = 268435456
+# Stop a batch after this long without progress. A moving batch has no limit.
 batch_timeout_seconds = 300
 batch_parallelism = 1
-# Split a timed-out batch and reduce the limits. Fast batches can grow to the configured maxima.
+# Split a stopped batch and reduce the limits. Fast batches can grow to the configured maxima.
 batch_adaptive = true
 batch_min_files = 1
 batch_min_bytes = 1
