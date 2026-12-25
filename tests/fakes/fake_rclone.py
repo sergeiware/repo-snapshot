@@ -6,6 +6,8 @@ Environment:
   FAKE_RCLONE_FAIL   comma list of ``<command>[:expired|:notfound]`` forcing that command to fail
   FAKE_RCLONE_STDERR_EXTRA  text appended to the failure message (to test redaction)
   FAKE_RCLONE_FREE_BYTES  free space reported by ``about`` (default 30 TiB)
+  FAKE_RCLONE_SLOW_FILE  send a batch containing this exact path slowly, with statistics lines
+  FAKE_RCLONE_STUCK_FILE  the same, but the byte count never moves
   FAKE_RCLONE_TIMEOUT_FILE  pause a filtered copy containing this exact path
 
 ``copy`` and ``sync`` also log ``{"transferred": [...]}`` naming the files whose content
@@ -121,6 +123,13 @@ def main(argv: list[str]) -> int:
         if os.environ.get("FAKE_RCLONE_TIMEOUT_FILE") in paths:
             print("injected test timeout", file=sys.stderr, flush=True)
             time.sleep(2)
+        slow = os.environ.get("FAKE_RCLONE_SLOW_FILE") in paths
+        if slow or os.environ.get("FAKE_RCLONE_STUCK_FILE") in paths:
+            for tick in range(20):
+                sent = tick if slow else 0
+                line = f"INFO  : {sent:>10} B / 20 B, {sent * 5}%, 1 B/s, ETA 1s"
+                print(line, file=sys.stderr, flush=True)
+                time.sleep(0.1)
 
     for item in filter(None, os.environ.get("FAKE_RCLONE_FAIL", "").split(",")):
         name, _, mode = item.partition(":")

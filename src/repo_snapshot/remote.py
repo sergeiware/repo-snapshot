@@ -8,12 +8,22 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from threading import Event
 
-from ._foundation import CmdResult, Redactor, RunFatal, get_logger, run_cmd_sync, trace
+from ._foundation import (
+    PROGRESS_SECONDS,
+    CmdResult,
+    Redactor,
+    RunFatal,
+    get_logger,
+    run_cmd_sync,
+    run_until_stalled,
+    trace,
+)
 from .config import SnapshotConfig
 from .manifest import render_latest_pointer, sha256_text
 from .retention import GIB, RetentionResult, apply_retention, snapshot_regex
@@ -25,6 +35,7 @@ _AUTH = re.compile(
     r"unauthori[sz]ed|\b401\b|invalid_client",
     re.IGNORECASE,
 )
+_STATS = re.compile(r"\bINFO\s*:\s+([\d.]+ \w+) / ([\d.]+ \w+), .*?ETA \S+(?: \(chk#(\d+/\d+)\))?")
 STALE_STAGING_AGE = timedelta(hours=24)
 SYNC_MARKER = ".sync-incomplete"
 LEGACY_MARKER_TEXT = "update in progress"
@@ -41,6 +52,33 @@ class RemoteError(RunFatal):
         self.timed_out = timed_out
 
 
+class TransferWatch:
+    """Judge rclone's error output: did it move since the last line, and is a report due?
+
+    rclone prints a statistics line at every interval, also when it is stuck, so such a line
+    counts only when its byte or check counters changed. Errors and retries never count.
+    """
+
+    def __init__(self, command: str):
+        self._command = command
+        self._last: tuple[str | None, ...] = ("0 B", "0 B", None)
+        self._moved = False
+        self._reported_at = time.monotonic()
+
+    def __call__(self, line: str) -> bool:
+        stats = _STATS.search(line)
+        moved = "INFO" in line if stats is None else stats.groups() != self._last
+        if stats is not None:
+            self._last = stats.groups()
+        self._moved |= moved
+        if self._moved and time.monotonic() - self._reported_at >= PROGRESS_SECONDS:
+            sent, total, checks = self._last
+            log.info("transfer_progress", cmd=self._command, sent=sent, total=total, checks=checks)
+            self._moved = False
+            self._reported_at = time.monotonic()
+        return moved
+
+
 class Rclone:
     def __init__(self, cfg: SnapshotConfig, binary: str = "rclone", *, job_slots: int = 1):
         self.cfg = cfg
@@ -55,7 +93,7 @@ class Rclone:
         base = f"{self.cfg.remote.remote_name}:{self.cfg.remote.root_path}"
         return f"{base}/{sub}".rstrip("/") if sub else base
 
-    def _tuning(self, *, batch: bool = False) -> list[str]:
+    def _tuning(self, stall_seconds: float, *, batch: bool = False) -> list[str]:
         r = self.cfg.remote
         args = [
             "--retries",
@@ -64,7 +102,7 @@ class Rclone:
             str(r.low_level_retries),
             "-v",
             "--stats",
-            "10m",
+            f"{min(30, stall_seconds / 4):g}s",
             "--stats-one-line",
         ]
         if r.bwlimit:
@@ -78,6 +116,7 @@ class Rclone:
         input_bytes: bytes | None = None,
         batch: bool = False,
         batch_budget_slots: int | None = None,
+        stall_seconds: float | None = None,
     ) -> CmdResult:
         trace(log, "rclone", cmd=args[0], argc=len(args))
         r = self.cfg.remote
@@ -90,7 +129,16 @@ class Rclone:
             "--tpslimit",
             str(r.tpslimit / slots),
         ]
-        res = run_cmd_sync([self.binary, *args, *budget], timeout=timeout, input_bytes=input_bytes)
+        argv = [self.binary, *args, *budget]
+        if stall_seconds is None:
+            res = run_cmd_sync(argv, timeout=timeout, input_bytes=input_bytes)
+        else:
+            res = run_until_stalled(
+                argv,
+                stall_seconds=stall_seconds,
+                made_progress=TransferWatch(args[0]),
+                input_bytes=input_bytes,
+            )
         if res.ok:
             return res
         err = self._redact(res.err)
@@ -164,7 +212,7 @@ class Rclone:
         sub: str,
         files: list[str],
         *,
-        timeout: float,
+        stall_seconds: float,
         batch_budget_slots: int | None = None,
     ) -> None:
         if len(files) == 1 and ("\n" in files[0] or "\r" in files[0]):
@@ -176,8 +224,8 @@ class Rclone:
         self.run(
             *args,
             "--checksum",
-            *self._tuning(batch=True),
-            timeout=timeout,
+            *self._tuning(stall_seconds, batch=True),
+            stall_seconds=stall_seconds,
             input_bytes=paths,
             batch=True,
             batch_budget_slots=batch_budget_slots,
@@ -233,13 +281,14 @@ class Rclone:
 
     def copy_within(self, src_sub: str, dst_sub: str, includes: list[str]) -> None:
         filters = [arg for pat in includes for arg in ("--include", pat)]
+        stall_seconds = self.cfg.remote.upload_timeout_seconds
         self.run(
             "copy",
             self.path(src_sub),
             self.path(dst_sub),
             *filters,
-            *self._tuning(),
-            timeout=self.cfg.remote.upload_timeout_seconds,
+            *self._tuning(stall_seconds),
+            stall_seconds=stall_seconds,
         )
 
     def size(self, sub: str, includes: list[str]) -> tuple[int, int]:

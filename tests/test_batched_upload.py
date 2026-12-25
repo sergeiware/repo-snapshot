@@ -4,6 +4,8 @@ import json
 import threading
 from types import SimpleNamespace
 
+import pytest
+
 
 def test_timeout_leaves_only_failed_files_outstanding_and_rerun_resumes(sandbox, monkeypatch):
     sandbox.make_repo("small", {"ok": "ok"})
@@ -144,7 +146,7 @@ def test_parallel_groups_never_share_a_full_batch_budget(tmp_path):
     active = []
     observed = []
 
-    def copy_batch(_root, _remote, files, *, timeout, batch_budget_slots):
+    def copy_batch(_root, _remote, files, *, stall_seconds, batch_budget_slots):
         with lock:
             active.append(batch_budget_slots)
             observed.append(tuple(active))
@@ -203,3 +205,17 @@ def test_export_globs_are_recorded_in_both_manifests(sandbox):
     assert entry["excluded_files"] == 1
     assert entry["export_exclude_paths"] == ["docs/evidence/**/*.png"]
     assert "docs/evidence/**/*.png" in (snap / "MANIFEST.md").read_text()
+
+
+@pytest.mark.parametrize("kind, code", [("SLOW", 0), ("STUCK", 3)])
+def test_only_a_batch_that_stops_moving_is_stopped(sandbox, monkeypatch, kind, code):
+    sandbox.make_repo("small", {"ok": "ok"})
+    config = sandbox.write_config(
+        "[remote]\nbatch_timeout_seconds = 0.6\nbatch_retries = 0\nbatch_adaptive = false\n"
+    )
+    monkeypatch.setenv(f"FAKE_RCLONE_{kind}_FILE", "repos/small/ok")
+
+    res = sandbox.cli("run", "--config", str(config), "--json")
+
+    assert res.returncode == code, res.stderr
+    assert ("no progress for 0.6s" in res.stderr) == bool(code)

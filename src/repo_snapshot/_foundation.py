@@ -17,8 +17,9 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -33,6 +34,9 @@ EXIT_USAGE = 2
 EXIT_FATAL = 3
 EXIT_PARTIAL = 10
 EXIT_CONFIG = 78
+
+# How often a run that waits or uploads says so, for a supervisor that stops a silent run.
+PROGRESS_SECONDS = 300
 
 TRACE = 5
 logging.addLevelName(TRACE, "TRACE")
@@ -144,16 +148,31 @@ class FileLock:
     def acquire(self, wait_seconds: float = 0) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
-        deadline = time.monotonic() + wait_seconds
+        started = time.monotonic()
+        next_report = started
         while not try_lock(fd):
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if now >= started + wait_seconds:
                 os.close(fd)
                 return False
+            if now >= next_report:
+                next_report = now + PROGRESS_SECONDS
+                get_logger("lock").info(
+                    "lock_waiting",
+                    path=str(self.path),
+                    holder_pid=self._holder_pid(),
+                    waited_seconds=round(now - started),
+                    limit_seconds=wait_seconds,
+                )
             time.sleep(0.2)
         self._fd = fd
         os.ftruncate(fd, 0)
         os.write(fd, f"{os.getpid()}\n".encode())
         return True
+
+    def _holder_pid(self) -> int | None:
+        text = self.path.read_text("utf-8", "replace").strip()
+        return int(text) if text.isdecimal() else None
 
     def release(self) -> None:
         if self._fd is not None:
@@ -634,6 +653,69 @@ def run_cmd_sync(
             msg += b"; last output: " + partial[-400:]
         return CmdResult(argv, 124, b"", msg, timed_out=True)
     return CmdResult(argv, cp.returncode, cp.stdout, cp.stderr)
+
+
+def run_until_stalled(
+    argv: list[str],
+    *,
+    stall_seconds: float,
+    made_progress: Callable[[str], bool],
+    input_bytes: bytes | None = None,
+) -> CmdResult:
+    """Run ``argv`` for as long as it moves; there is no limit on its total time.
+
+    ``made_progress`` judges each line of error output while the command runs. The command
+    is stopped once ``stall_seconds`` pass without a line that shows progress.
+    """
+    moved_at = time.monotonic()
+    lines: list[bytes] = []
+
+    def read_errors() -> None:
+        nonlocal moved_at
+        for line in proc.stderr:
+            lines.append(line)
+            if made_progress(line.decode("utf-8", "replace")):
+                moved_at = time.monotonic()
+
+    def feed() -> None:
+        with contextlib.suppress(BrokenPipeError), proc.stdin:
+            proc.stdin.write(input_bytes)
+
+    out: list[bytes] = []
+    try:
+        proc = subprocess.Popen(  # noqa: S603 - argv list, shell=False
+            argv,
+            stdin=subprocess.DEVNULL if input_bytes is None else subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except FileNotFoundError as exc:
+        return CmdResult(argv, 127, b"", f"cannot execute {argv[0]}: {exc}".encode())
+    tasks = [read_errors, lambda: out.append(proc.stdout.read())]
+    if input_bytes is not None:
+        tasks.append(feed)
+    threads = [threading.Thread(target=task, daemon=True) for task in tasks]
+    for thread in threads:
+        thread.start()
+    stalled = False
+    try:
+        while proc.poll() is None and not stalled:
+            left = moved_at + stall_seconds - time.monotonic()
+            stalled = left <= 0
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=max(0, min(left, 1)))
+    finally:
+        proc.kill()
+        proc.wait()
+    for thread in threads:
+        thread.join(timeout=5)
+    err = b"".join(lines)
+    if stalled:
+        message = f"no progress for {stall_seconds:g}s".encode()
+        if err:
+            message += b"; last output: " + err[-400:]
+        return CmdResult(argv, 124, b"", message, timed_out=True)
+    return CmdResult(argv, proc.returncode, b"".join(out), err)
 
 
 @contextlib.contextmanager

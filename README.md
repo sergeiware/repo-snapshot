@@ -126,7 +126,7 @@ Unknown keys are errors. See the [default config](config/repo-snapshot.template.
 |---|---:|---|
 | `batch_max_files` | 250 | Maximum files in one batch |
 | `batch_max_bytes` | 268435456 | Maximum bytes in one batch. A larger individual file travels alone |
-| `batch_timeout_seconds` | 300 | Deadline for one batch attempt |
+| `batch_timeout_seconds` | 300 | Longest time one batch may go without progress. A batch that keeps moving has no time limit |
 | `batch_parallelism` | 1 | Maximum concurrent batches from different repos |
 | `batch_adaptive` | true | Shrink after timeouts and grow after fast copies |
 | `batch_min_files` / `batch_min_bytes` | 1 / 1 | Lower bounds for adaptive limits |
